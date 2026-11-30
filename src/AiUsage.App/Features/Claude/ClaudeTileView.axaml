@@ -226,8 +226,12 @@
                                     Fraction="{Binding SessionResetFraction}"/>
                 </Grid>
 
-                <!-- (empty logo cell) 7d ▓▓▓ 31% ◔ -->
+                <!-- (logo only without a 5h row, e.g. Ultra) 7d ▓▓▓ 31% ◔ -->
                 <Grid ColumnDefinitions="16,18,*,30,Auto" IsVisible="{Binding HasWeeklyLimit}">
+                    <Viewbox Grid.Column="0" Width="12" Height="12" IsVisible="{Binding !HasLimit}"
+                             HorizontalAlignment="Left" VerticalAlignment="Center">
+                        <Path Data="{StaticResource ClaudeLogoGeometry}" Fill="#D97757"/>
+                    </Viewbox>
                     <TextBlock Grid.Column="1" Text="7d" FontSize="9"
                                Foreground="{DynamicResource MutedBrush}" VerticalAlignment="Center"/>
                     <ProgressBar Grid.Column="2" Minimum="0" Maximum="1" Value="{Binding WeeklyUtilization}"

@@ -58,7 +58,8 @@ no token pasting. Each provider has a **Connect** button (and **Disconnect** to 
   the 5h window on Plus / Pro, the monthly window on a free account, or the monthly
   credit allowance on a Business seat. If the account reports none, the tile says so.
 - **GitHub Copilot**: Connect starts a GitHub **device-flow** sign-in: your browser
-  opens with a code to authorize. After that the tile shows your premium-request quota.
+  opens with a code to authorize. After that the tile shows your AI Credits usage
+  (premium requests on legacy annual plans).
 
 ### Customising the dashboard
 
