@@ -7,7 +7,7 @@ using AiUsage.Core.Models;
 namespace AiUsage.Core.Adapters.Copilot;
 
 /// <summary>
-/// Reads the GitHub Copilot premium-request quota from the internal API the editor
+/// Reads the GitHub Copilot quota from the internal API the editor
 /// plugins use: GET https://api.github.com/copilot_internal/user, authorised with the
 /// GitHub OAuth token from the device flow. The endpoint is undocumented, so the parser
 /// targets exactly one shape, the body captured from a live Business seat on 2026-10-09
@@ -52,20 +52,23 @@ public sealed class CopilotApiAdapter : ISourceAdapter
         // the tile on "Loading…" with no explanation.
         var snap = ParseSnapshot(await resp.Content.ReadAsStringAsync(ct))
             ?? throw new InvalidOperationException(
-                "GitHub returned no Copilot premium-request quota. Its response format may have changed.");
+                "GitHub returned no Copilot quota. Its response format may have changed.");
 
         await sink.EmitLimitsAsync([snap]);
     }
 
     /// <summary>
-    /// Parses the premium-request quota of a copilot_internal/user payload:
+    /// Parses the premium_interactions quota of a copilot_internal/user payload:
     /// { "quota_reset_date_utc": "2026-11-01T00:00:00.000Z",
     ///   "quota_snapshots": {
     ///     "premium_interactions": { "percent_remaining": 82.0, "unlimited": false,
     ///                               "entitlement": 15000, "remaining": 12305, … },
     ///     "chat": { "unlimited": true, … }, "completions": { "unlimited": true, … } } }
-    /// Only premium_interactions is read: chat and completions are unlimited on paid seats
-    /// and the tile is labelled "Premium". An unlimited premium quota reports 0 % used.
+    /// Only premium_interactions is read: chat and completions are unlimited on paid seats.
+    /// Top-level token_based_billing: true means the quota counts AI Credits (billing since
+    /// 2026-06-01); otherwise it is a legacy premium-request plan (annual Pro/Pro+)
+    /// and the tile keeps its default label.
+    /// An unlimited premium quota reports 0 % used.
     /// Returns null when the quota or its reset date is missing.
     /// </summary>
     public static LimitSnapshot? ParseSnapshot(string json)
@@ -96,9 +99,13 @@ public sealed class CopilotApiAdapter : ISourceAdapter
                      pr.ValueKind != JsonValueKind.Number || !pr.TryGetDouble(out percentRemaining))
                 return null;
 
+            var tokenBilled = root.TryGetProperty("token_based_billing", out var tbb) &&
+                              tbb.ValueKind == JsonValueKind.True;
+
             return new LimitSnapshot(
                 Source.Copilot, LimitWindow.Monthly,
-                Math.Clamp((100.0 - percentRemaining) / 100.0, 0.0, 1.0), resetsAt);
+                Math.Clamp((100.0 - percentRemaining) / 100.0, 0.0, 1.0), resetsAt,
+                tokenBilled ? "AI Credits" : null);
         }
         catch (JsonException) { return null; }
     }

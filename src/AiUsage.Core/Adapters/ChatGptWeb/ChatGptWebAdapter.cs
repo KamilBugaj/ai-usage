@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text.Json;
 using AiUsage.Core.Config;
 using AiUsage.Core.Models;
@@ -10,21 +11,18 @@ namespace AiUsage.Core.Adapters.ChatGptWeb;
 /// The API is internal and undocumented, so each parser targets exactly one shape, pinned
 /// as a fixture in ChatGptWebAdapterTests: bodies captured from live free and Business
 /// accounts, plus the two-window Plus/Pro form as the open-source Codex CLI reads it from
-/// the same endpoint. No alternative field names or endpoints are tried on spec. If a
-/// payload changes, capture the new body and update the parser.
+/// the same endpoint. One wham/usage request carries either the plan's rate-limit windows
+/// or, on a Business seat, its monthly credit cap. No alternative field names or endpoints
+/// are tried on spec. If a payload changes, capture the new body and update the parser.
 /// </summary>
 public sealed class ChatGptWebAdapter : ISourceAdapter
 {
     // NextAuth session (cookie auth). Yields the short-lived access token the API wants.
     private const string SessionUrl = "https://chatgpt.com/api/auth/session";
 
-    // The rate-limit windows of the signed-in account; also what the Codex CLI polls.
+    // The rate-limit windows (or a Business seat's credit cap) of the signed-in account;
+    // also what the Codex CLI polls.
     private const string UsageUrl = "https://chatgpt.com/backend-api/wham/usage";
-
-    // Business/Enterprise seats have no rate-limit window. Their cap is an admin-set
-    // monthly credit allowance, the number Settings → Usage renders.
-    private static string MonthlyCreditsUrl(string accountId)
-        => $"https://chatgpt.com/backend-api/accounts/{accountId}/spend-controls/current-user/monthly-usage";
 
     // A window's length decides its lane: Plus/Pro report ~5h and ~7d, free accounts ~30d.
     private const double TenHoursSeconds = 10 * 60 * 60;
@@ -48,33 +46,22 @@ public sealed class ChatGptWebAdapter : ISourceAdapter
             ?? throw new InvalidOperationException("ChatGPT session carries no access token. Reconnect ChatGPT in Settings.");
         var (accountId, planType) = ParseAuthClaims(accessToken);
 
-        // The usage endpoints are account-scoped: without ChatGPT-Account-Id an account with
+        // The usage endpoint is account-scoped: without ChatGPT-Account-Id an account with
         // several workspaces (personal + Business) can get another workspace's answer.
         var headers = new Dictionary<string, string> { ["Authorization"] = $"Bearer {accessToken}" };
         if (accountId is not null)
             headers["ChatGPT-Account-Id"] = accountId;
 
-        var windows = ParseSnapshots(await FetchAsync("usage", UsageUrl, headers, ct));
-        if (windows.Count > 0)
+        var limits = ParseSnapshots(await FetchAsync("usage", UsageUrl, headers, ct));
+        if (limits.Count > 0)
         {
-            await sink.EmitLimitsAsync(windows);
+            await sink.EmitLimitsAsync(limits);
             return;
         }
 
-        // A failed request surfaces like any other: reading it as "no cap" would report a
-        // capped seat as having no usage data whenever the endpoint hiccups.
-        if (accountId is not null &&
-            ParseMonthlyCredits(
-                await FetchAsync("credits", MonthlyCreditsUrl(accountId), headers, ct),
-                DateTimeOffset.UtcNow) is { } credits)
-        {
-            await sink.EmitLimitsAsync([credits]);
-            return;
-        }
-
-        // Neither a window nor a credit cap. On a paid seat that is a normal state (an
-        // uncapped Business seat), so it is reported as a muted line, not an error.
-        if (planType is not null && !planType.Contains("free", StringComparison.OrdinalIgnoreCase))
+        // Neither a window nor a credit cap. On any plan other than free that is a normal
+        // state (an uncapped Business seat), so it is reported as a muted line, not an error.
+        if (planType is not null && !string.Equals(planType, "free", StringComparison.OrdinalIgnoreCase))
             throw new UsageUnavailableException(
                 $"{char.ToUpperInvariant(planType[0])}{planType[1..]} account: no usage data");
 
@@ -146,13 +133,18 @@ public sealed class ChatGptWebAdapter : ISourceAdapter
     // ── GET /backend-api/wham/usage ───────────────────────────────────────────
 
     /// <summary>
-    /// Parses the rate-limit windows of a wham/usage payload:
+    /// Parses the limits of a wham/usage payload. Free and Plus/Pro accounts carry
+    /// rate-limit windows:
     /// { "plan_type": "free",
     ///   "rate_limit": { "primary_window": { "used_percent": 5, "limit_window_seconds": 2592000,
     ///                                       "reset_at": 1786730882 },
     ///                   "secondary_window": null } }
     /// Plus/Pro carry a ~5h primary and a ~7d secondary; free accounts one ~30d primary.
-    /// Business seats answer with "rate_limit": null, which yields no window.
+    /// Business seats answer with "rate_limit": null and their monthly credit cap instead:
+    /// { "plan_type": "business", "rate_limit": null,
+    ///   "spend_control": { "individual_limit": { "unit": "credit", "limit": "3500",
+    ///                                            "used": "2504.21", "reset_at": 1796083200 } } }
+    /// An uncapped seat ("spend_control" or "individual_limit" null) yields nothing.
     /// </summary>
     public static IReadOnlyList<LimitSnapshot> ParseSnapshots(string json)
     {
@@ -162,12 +154,18 @@ public sealed class ChatGptWebAdapter : ISourceAdapter
             using var doc = JsonDocument.Parse(json);
             var root = doc.RootElement;
             if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("rate_limit", out var rateLimit) ||
-                rateLimit.ValueKind != JsonValueKind.Object) return result;
+                !root.TryGetProperty("rate_limit", out var rateLimit)) return result;
 
-            foreach (var key in new[] { "primary_window", "secondary_window" })
-                if (rateLimit.TryGetProperty(key, out var el) && ParseWindow(el) is { } snap)
-                    result.Add(snap);
+            if (rateLimit.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var key in new[] { "primary_window", "secondary_window" })
+                    if (rateLimit.TryGetProperty(key, out var el) && ParseWindow(el) is { } snap)
+                        result.Add(snap);
+            }
+            else if (rateLimit.ValueKind == JsonValueKind.Null && ParseCreditCap(root) is { } cap)
+            {
+                result.Add(cap);
+            }
         }
         catch (JsonException) { }
 
@@ -196,37 +194,22 @@ public sealed class ChatGptWebAdapter : ISourceAdapter
             DateTimeOffset.FromUnixTimeSeconds((long)resetAt));
     }
 
-    // ── GET /backend-api/accounts/{id}/spend-controls/current-user/monthly-usage ──
-
-    /// <summary>
-    /// Parses a Business seat's monthly credit allowance:
-    /// { "effective_monthly_limit": { "limit": 7500, "enforcement_mode": "HARD_CAP",
-    ///                                "limit_mode": "amount_credits" },
-    ///   "current_month_usage": 1634.88 }
-    /// Returns null when no cap is configured (an unlimited seat has nothing to plot).
-    /// </summary>
-    public static LimitSnapshot? ParseMonthlyCredits(string json, DateTimeOffset now)
+    // A Business seat's admin-set monthly credit allowance, the number Settings → Usage renders.
+    private static LimitSnapshot? ParseCreditCap(JsonElement root)
     {
-        try
-        {
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
-            if (root.ValueKind != JsonValueKind.Object ||
-                !root.TryGetProperty("effective_monthly_limit", out var cap) ||
-                cap.ValueKind != JsonValueKind.Object ||
-                !TryReadNumber(cap, "limit", out var limit) || limit <= 0 ||
-                !TryReadNumber(root, "current_month_usage", out var used)) return null;
+        if (!root.TryGetProperty("spend_control", out var spend) ||
+            spend.ValueKind != JsonValueKind.Object ||
+            !spend.TryGetProperty("individual_limit", out var cap) ||
+            cap.ValueKind != JsonValueKind.Object ||
+            !TryReadNumericString(cap, "limit", out var limit) || limit <= 0 ||
+            !TryReadNumericString(cap, "used", out var used) ||
+            !TryReadNumber(cap, "reset_at", out var resetAt)) return null;
 
-            // The payload carries no reset time: the allowance renews with the calendar
-            // month, which is also how the ChatGPT UI derives the date it shows.
-            var resetsAt = new DateTimeOffset(now.Year, now.Month, 1, 0, 0, 0, TimeSpan.Zero)
-                .AddMonths(1);
-
-            return new LimitSnapshot(
-                Source.ChatGptWeb, LimitWindow.Monthly,
-                Math.Clamp(used / limit, 0.0, 1.0), resetsAt);
-        }
-        catch (JsonException) { return null; }
+        // used / limit, not used_percent: the latter is rounded to a whole percent.
+        return new LimitSnapshot(
+            Source.ChatGptWeb, LimitWindow.Monthly,
+            Math.Clamp(used / limit, 0.0, 1.0),
+            DateTimeOffset.FromUnixTimeSeconds((long)resetAt));
     }
 
     // ── Field readers ─────────────────────────────────────────────────────────
@@ -236,6 +219,15 @@ public sealed class ChatGptWebAdapter : ISourceAdapter
         => el.TryGetProperty(name, out var p) && p.ValueKind == JsonValueKind.String &&
            p.GetString() is { Length: > 0 } s
             ? s : null;
+
+    // A number sent as a JSON string, e.g. "2504.219931960106". A JSON number is not accepted.
+    private static bool TryReadNumericString(JsonElement el, string name, out double value)
+    {
+        value = 0;
+        return ReadString(el, name) is { } s &&
+               double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out value) &&
+               double.IsFinite(value);
+    }
 
     private static bool TryReadNumber(JsonElement el, string name, out double value)
     {

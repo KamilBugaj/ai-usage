@@ -43,6 +43,22 @@ public class CopilotApiAdapterTests
         // Midnight UTC exactly: the date-only quota_reset_date would have been read in
         // the machine's local zone.
         Assert.Equal(new DateTimeOffset(2026, 11, 1, 0, 0, 0, TimeSpan.Zero), snap.ResetsAt);
+        Assert.Equal("AI Credits", snap.Label); // top-level token_based_billing: true
+    }
+
+    [Fact]
+    public void ParseSnapshot_NoTokenBasedBilling_KeepsDefaultLabel()
+    {
+        var snap = CopilotApiAdapter.ParseSnapshot(Payload("""{"percent_remaining":82.0,"unlimited":false}"""));
+        Assert.Null(snap!.Label);
+    }
+
+    [Fact]
+    public void ParseSnapshot_TokenBasedBillingFalse_KeepsDefaultLabel()
+    {
+        var snap = CopilotApiAdapter.ParseSnapshot(
+            User.Replace("\"token_based_billing\": true", "\"token_based_billing\": false"));
+        Assert.Null(snap!.Label);
     }
 
     [Theory]

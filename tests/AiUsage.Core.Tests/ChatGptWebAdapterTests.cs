@@ -4,8 +4,8 @@ using AiUsage.Core.Models;
 namespace AiUsage.Core.Tests;
 
 /// <summary>
-/// The fixtures are the contract the adapter is written against. FreeUsage, BusinessUsage
-/// and MonthlyCredits are bodies captured from live accounts (July 2026); PlusUsage is the
+/// The fixtures are the contract the adapter is written against. FreeUsage (July 2026) and
+/// BusinessUsage (November 2026) are bodies captured from live accounts; PlusUsage is the
 /// two-window form the open-source Codex CLI reads from the same endpoint. When a payload
 /// changes, capture the new body here first, then adjust the parser.
 /// </summary>
@@ -39,16 +39,14 @@ public class ChatGptWebAdapterTests
         }
         """;
 
-    // GET /backend-api/wham/usage — live Business seat: 200, but every usage field null.
+    // GET /backend-api/wham/usage — live Business seat (2026-11-28, ids replaced): no
+    // rate-limit window, a monthly credit cap under spend_control. spend-controls/
+    // current-user/monthly-usage reported the same 2504.22 of 3500 credits at the time.
     private const string BusinessUsage =
-        """{"plan_type":"business","rate_limit":null,"additional_rate_limits":null,"credits":{"has_credits":false}}""";
+        """{"user_id":"user-1","account_id":"acc-1","email":"someone@example.com","plan_type":"business","rate_limit":null,"code_review_rate_limit":null,"additional_rate_limits":null,"model_usage":{"gpt-6-astra":{"available":true,"available_at":null,"credits_would_enable":false}},"credits":{"has_credits":true,"unlimited":false,"overage_limit_reached":false,"balance":null,"approx_local_messages":null,"approx_cloud_messages":null},"spend_control":{"reached":false,"individual_limit":{"source":"workspace_spend_controls","unit":"credit","limit":"3500","used":"2504.219931960106","remaining":"995.7800680398941","used_percent":72,"remaining_percent":28,"reset_after_seconds":197085,"reset_at":1796083200}},"rate_limit_reached_type":null,"promo":null,"rate_limit_reset_credits":{"available_count":0,"applicable_available_count":0}}""";
 
-    // GET …/spend-controls/current-user/monthly-usage — live Business seat, the numbers the
-    // ChatGPT UI renders as "1635 of 7500 credits used, 78% remaining".
-    private const string MonthlyCredits = """
-        {"effective_monthly_limit":{"limit":7500,"enforcement_mode":"HARD_CAP","limit_mode":"amount_credits"},
-         "current_month_usage":1634.8825812339783}
-        """;
+    // GET /backend-api/wham/usage — a seat with neither a window nor a credit cap.
+    private const string NoUsageData = """{"plan_type":"business","rate_limit":null,"spend_control":null}""";
 
     // ── ParseAccessToken (/api/auth/session) ──────────────────────────────────
 
@@ -127,8 +125,49 @@ public class ChatGptWebAdapterTests
     }
 
     [Fact]
-    public void ParseSnapshots_BusinessSeat_HasNoWindow()
-        => Assert.Empty(ChatGptWebAdapter.ParseSnapshots(BusinessUsage));
+    public void ParseSnapshots_BusinessSeat_MonthlyCreditCap()
+    {
+        var snap = Assert.Single(ChatGptWebAdapter.ParseSnapshots(BusinessUsage));
+
+        Assert.Equal(Source.ChatGptWeb, snap.Source);
+        Assert.Equal(LimitWindow.Monthly, snap.Window);
+        // used / limit (2504.22 / 3500), not the rounded used_percent (72).
+        Assert.Equal(0.7155, snap.Utilization, precision: 4);
+        Assert.Equal(new DateTimeOffset(2026, 12, 1, 0, 0, 0, TimeSpan.Zero), snap.ResetsAt);
+    }
+
+    [Theory]
+    [InlineData("\"4000\"", 1.0)]
+    [InlineData("\"-5\"",   0.0)]
+    public void ParseSnapshots_CreditCap_UtilizationIsClamped(string used, double expected)
+    {
+        var json = CreditCap($"\"limit\":\"3500\",\"used\":{used},\"reset_at\":1796083200");
+        Assert.Equal(expected, Assert.Single(ChatGptWebAdapter.ParseSnapshots(json)).Utilization);
+    }
+
+    [Theory]
+    // Uncapped seats.
+    [InlineData("""{"plan_type":"business","rate_limit":null,"spend_control":null}""")]
+    [InlineData("""{"plan_type":"business","rate_limit":null,"spend_control":{"reached":false,"individual_limit":null}}""")]
+    [InlineData("""{"plan_type":"business","rate_limit":null}""")]
+    public void ParseSnapshots_NoCreditCap_ReturnsEmpty(string json)
+        => Assert.Empty(ChatGptWebAdapter.ParseSnapshots(json));
+
+    [Theory]
+    [InlineData("\"limit\":\"0\",\"used\":\"0\",\"reset_at\":1796083200")]
+    [InlineData("\"limit\":\"-1\",\"used\":\"0\",\"reset_at\":1796083200")]
+    // Missing fields.
+    [InlineData("\"used\":\"2504.2\",\"reset_at\":1796083200")]
+    [InlineData("\"limit\":\"3500\",\"reset_at\":1796083200")]
+    [InlineData("\"limit\":\"3500\",\"used\":\"2504.2\",\"reset_after_seconds\":197085")]
+    // Wrong types: limit and used are numeric strings, reset_at a number. No other form is read.
+    [InlineData("\"limit\":3500,\"used\":\"2504.2\",\"reset_at\":1796083200")]
+    [InlineData("\"limit\":\"3500\",\"used\":2504.2,\"reset_at\":1796083200")]
+    [InlineData("\"limit\":\"3500\",\"used\":\"2504.2\",\"reset_at\":\"1796083200\"")]
+    [InlineData("\"limit\":\"lots\",\"used\":\"2504.2\",\"reset_at\":1796083200")]
+    [InlineData("\"limit\":\"\",\"used\":\"2504.2\",\"reset_at\":1796083200")]
+    public void ParseSnapshots_InvalidCreditCap_ReturnsEmpty(string fields)
+        => Assert.Empty(ChatGptWebAdapter.ParseSnapshots(CreditCap(fields)));
 
     [Theory]
     [InlineData(18000,   LimitWindow.Session5h)]  // 5h
@@ -169,50 +208,12 @@ public class ChatGptWebAdapterTests
     public void ParseSnapshots_NoKnownWindow_ReturnsEmpty(string json)
         => Assert.Empty(ChatGptWebAdapter.ParseSnapshots(json));
 
-    // ── ParseMonthlyCredits (spend-controls) ──────────────────────────────────
-
-    [Fact]
-    public void ParseMonthlyCredits_BusinessSeat_MapsToMonthlyUtilization()
-    {
-        var now = new DateTimeOffset(2026, 7, 15, 18, 0, 0, TimeSpan.Zero);
-
-        var snap = ChatGptWebAdapter.ParseMonthlyCredits(MonthlyCredits, now);
-
-        Assert.NotNull(snap);
-        Assert.Equal(LimitWindow.Monthly, snap.Window);
-        Assert.Equal(0.218, snap.Utilization, precision: 3);
-        // Renews at the start of the next calendar month.
-        Assert.Equal(new DateTimeOffset(2026, 8, 1, 0, 0, 0, TimeSpan.Zero), snap.ResetsAt);
-    }
-
-    [Fact]
-    public void ParseMonthlyCredits_December_RollsIntoNextYear()
-    {
-        var snap = ChatGptWebAdapter.ParseMonthlyCredits(
-            MonthlyCredits, new DateTimeOffset(2026, 12, 31, 23, 0, 0, TimeSpan.Zero));
-        Assert.Equal(new DateTimeOffset(2027, 1, 1, 0, 0, 0, TimeSpan.Zero), snap!.ResetsAt);
-    }
-
-    [Theory]
-    [InlineData("""{"effective_monthly_limit":null,"current_month_usage":12.5}""")] // unlimited seat
-    [InlineData("""{"effective_monthly_limit":{"limit":0},"current_month_usage":0}""")]
-    [InlineData("""{"effective_monthly_limit":{"limit":7500}}""")]
-    [InlineData("[]")]
-    [InlineData("not json")]
-    public void ParseMonthlyCredits_NoCap_ReturnsNull(string json)
-        => Assert.Null(ChatGptWebAdapter.ParseMonthlyCredits(json, DateTimeOffset.UtcNow));
-
     // ── PollOnceAsync ─────────────────────────────────────────────────────────
 
     private const string SessionUrl = "https://chatgpt.com/api/auth/session";
     private const string UsageUrl = "https://chatgpt.com/backend-api/wham/usage";
-    private static string CreditsUrl(string account)
-        => $"https://chatgpt.com/backend-api/accounts/{account}/spend-controls/current-user/monthly-usage";
 
     private static string Session(string? account, string? plan) => $$"""{"accessToken":"{{Jwt(account, plan)}}"}""";
-
-    // Spend-controls body of a seat with no cap configured.
-    private const string NoCap = """{"effective_monthly_limit":null,"current_month_usage":12.5}""";
 
     [Fact]
     public async Task PollOnceAsync_FreeAccount_EmitsItsWindow_ScopedToTheAccount()
@@ -223,7 +224,6 @@ public class ChatGptWebAdapterTests
         await new ChatGptWebAdapter(fetcher).PollOnceAsync(sink, CancellationToken.None);
 
         Assert.Equal(LimitWindow.Monthly, Assert.Single(sink.Limits).Window);
-        // One usage endpoint, nothing else: no credits lookup once a window is found.
         Assert.Equal(new[] { SessionUrl, UsageUrl }, fetcher.Requested);
         var headers = fetcher.Headers[UsageUrl]!;
         Assert.Equal($"Bearer {Jwt("acc", "free")}", headers["Authorization"]);
@@ -231,47 +231,44 @@ public class ChatGptWebAdapterTests
     }
 
     [Fact]
-    public async Task PollOnceAsync_BusinessSeat_FallsBackToMonthlyCredits()
+    public async Task PollOnceAsync_BusinessSeat_EmitsMonthlyCreditCap_FromTheUsageBodyAlone()
     {
-        var fetcher = new FakeFetcher
-        {
-            [SessionUrl] = Session("acc", "business"),
-            [UsageUrl] = BusinessUsage,
-            [CreditsUrl("acc")] = MonthlyCredits,
-        };
+        var fetcher = new FakeFetcher { [SessionUrl] = Session("acc", "business"), [UsageUrl] = BusinessUsage };
         var sink = new RecordingSink();
 
         await new ChatGptWebAdapter(fetcher).PollOnceAsync(sink, CancellationToken.None);
 
         var snap = Assert.Single(sink.Limits);
         Assert.Equal(LimitWindow.Monthly, snap.Window);
-        Assert.Equal(0.218, snap.Utilization, precision: 3);
-        Assert.Equal("acc", fetcher.Headers[CreditsUrl("acc")]!["ChatGPT-Account-Id"]);
+        Assert.Equal(0.7155, snap.Utilization, precision: 4);
+        Assert.Equal(DateTimeOffset.FromUnixTimeSeconds(1796083200), snap.ResetsAt);
+        // No spend-controls request: wham/usage already carries the cap.
+        Assert.Equal(new[] { SessionUrl, UsageUrl }, fetcher.Requested);
+        Assert.Equal("acc", fetcher.Headers[UsageUrl]!["ChatGPT-Account-Id"]);
     }
 
-    [Fact]
-    public async Task PollOnceAsync_PaidSeatWithNoWindowAndNoCap_IsUnavailableNotAnError()
+    [Theory]
+    [InlineData("business", "Business account: no usage data")]
+    // Only the exact "free" plan is the free plan; a name that merely contains it is not.
+    [InlineData("free_workspace", "Free_workspace account: no usage data")]
+    public async Task PollOnceAsync_NonFreePlanWithNoWindowAndNoCap_IsUnavailableNotAnError(string plan, string expected)
     {
-        var fetcher = new FakeFetcher
-        {
-            [SessionUrl] = Session("acc", "business"), [UsageUrl] = BusinessUsage, [CreditsUrl("acc")] = NoCap,
-        };
+        var fetcher = new FakeFetcher { [SessionUrl] = Session("acc", plan), [UsageUrl] = NoUsageData };
 
         var ex = await Assert.ThrowsAsync<UsageUnavailableException>(
             () => new ChatGptWebAdapter(fetcher).PollOnceAsync(new RecordingSink(), CancellationToken.None));
 
-        Assert.Equal("Business account: no usage data", ex.Message);
+        Assert.Equal(expected, ex.Message);
+        Assert.Equal(new[] { SessionUrl, UsageUrl }, fetcher.Requested);
     }
 
     [Theory]
     [InlineData("free", "ChatGPT returned no usage data for this account. (plan: free)")]
+    [InlineData("FREE", "ChatGPT returned no usage data for this account. (plan: FREE)")]
     [InlineData(null, "ChatGPT returned no usage data for this account.")]
     public async Task PollOnceAsync_NoDataOnAFreeOrUnknownPlan_IsAnError(string? plan, string expected)
     {
-        var fetcher = new FakeFetcher
-        {
-            [SessionUrl] = Session("acc", plan), [UsageUrl] = BusinessUsage, [CreditsUrl("acc")] = NoCap,
-        };
+        var fetcher = new FakeFetcher { [SessionUrl] = Session("acc", plan), [UsageUrl] = NoUsageData };
 
         var ex = await Assert.ThrowsAsync<InvalidOperationException>(
             () => new ChatGptWebAdapter(fetcher).PollOnceAsync(new RecordingSink(), CancellationToken.None));
@@ -280,21 +277,9 @@ public class ChatGptWebAdapterTests
     }
 
     [Fact]
-    public async Task PollOnceAsync_CreditsRequestFails_SurfacesTheErrorInsteadOfReportingNoData()
+    public async Task PollOnceAsync_NoAccountClaim_SendsNoAccountHeader()
     {
-        // Read as "no cap", a hiccup here would tell a capped Business seat it has no usage data.
-        var fetcher = new FakeFetcher { [SessionUrl] = Session("acc", "business"), [UsageUrl] = BusinessUsage };
-
-        var ex = await Assert.ThrowsAsync<HttpRequestException>(
-            () => new ChatGptWebAdapter(fetcher).PollOnceAsync(new RecordingSink(), CancellationToken.None));
-
-        Assert.Equal("ChatGPT credits request failed: HTTP 404", ex.Message);
-    }
-
-    [Fact]
-    public async Task PollOnceAsync_NoAccountClaim_SendsNoAccountHeaderAndSkipsCredits()
-    {
-        var fetcher = new FakeFetcher { [SessionUrl] = Session(null, "plus"), [UsageUrl] = BusinessUsage };
+        var fetcher = new FakeFetcher { [SessionUrl] = Session(null, "plus"), [UsageUrl] = NoUsageData };
 
         await Assert.ThrowsAsync<UsageUnavailableException>(
             () => new ChatGptWebAdapter(fetcher).PollOnceAsync(new RecordingSink(), CancellationToken.None));
@@ -331,6 +316,9 @@ public class ChatGptWebAdapterTests
 
     private static string PrimaryWindow(string fields)
         => "{\"rate_limit\":{\"primary_window\":{" + fields + "}}}";
+
+    private static string CreditCap(string fields)
+        => "{\"rate_limit\":null,\"spend_control\":{\"individual_limit\":{" + fields + "}}}";
 
     // An unsigned access token carrying the OpenAI auth claim; null fields are omitted.
     private static string Jwt(string? account, string? plan)

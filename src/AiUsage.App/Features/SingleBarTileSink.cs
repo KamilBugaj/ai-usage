@@ -7,8 +7,9 @@ namespace AiUsage.App.Features;
 
 /// <summary>
 /// How a single-bar provider tile renders a snapshot: the countdown granularity, the
-/// status-line prefix ("Limit" / "Premium"), how to derive the window length from the reset
-/// time, and (optionally) which limit window to show when the adapter emits several.
+/// default status-line prefix ("Limit" / "Premium"; a snapshot Label overrides it), how to
+/// derive the window length from the reset time, and (optionally) which limit window to show
+/// when the adapter emits several.
 /// </summary>
 internal sealed record SingleBarTileSpec(
     Func<LimitWindow, ResetFormat> Format,
@@ -53,7 +54,7 @@ internal sealed class SingleBarTileSink : IUsageSink
             _tile.HasLimit           = true;
             _tile.Utilization        = s.Utilization;
             _tile.UtilizationLabel   = $"{pct}%";
-            _tile.StatusLine         = $"{_spec.StatusPrefix}: {pct}% used";
+            _tile.StatusLine         = $"{s.Label ?? _spec.StatusPrefix}: {pct}% used";
             _tile.ResetsAt           = $"resets {resetsIn}";
             _tile.UpdatedAt          = updatedAt;
             _tile.SessionResetsAtUtc = s.ResetsAt;

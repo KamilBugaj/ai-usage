@@ -7,8 +7,10 @@ Desktop tray app that shows AI usage limits from several providers as tiles in o
 Providers (connect / disconnect in Settings; tokens persist to config, nothing is pasted by hand):
 - Claude.ai (`ClaudeWebAdapter`): WebView2 login; 5h + 7d limits, optional credit balances
 - ChatGPT (`ChatGptWebAdapter`): WebView2 login; the plan's window from `wham/usage` (5h on
-  Plus/Pro, ~30d on free) or a Business seat's monthly credit allowance (spend-controls)
-- GitHub Copilot (`CopilotApiAdapter`): OAuth device flow; premium-request % from
+  Plus/Pro, ~30d on free) or a Business seat's monthly credit allowance
+  (`spend_control.individual_limit` in the same body)
+- GitHub Copilot (`CopilotApiAdapter`): OAuth device flow; AI Credits % (premium requests on
+  legacy annual plans) from
   `api.github.com/copilot_internal/user`
 
 ## Stack
